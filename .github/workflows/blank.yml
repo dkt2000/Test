@@ -1,0 +1,192 @@
+# This workflow will build a .NET project
+# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-net
+
+name: xUnittests
+
+on:
+  push:
+    branches: [ "xUnittests"]
+    paths-ignore:
+      - Actor.*/**
+      - Configuration.Gateway/**
+      - Contracts.Actor.*/**
+  pull_request:
+    branches: [ "xUnittests" ]
+    paths-ignore:
+      - Actor.*/**
+      - Configuration.Gateway/**
+      - Contracts.Actor.*/**
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - test
+          - staging
+      deploy:
+        description: 'Deploy to EC2 via SSM'
+        required: true
+        default: false
+        type: boolean
+      artifact_version:
+        description: 'Artifact version to deploy (e.g., 1.0.123.0) - leave empty to deploy latest build'
+        required: false
+        type: string
+    
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}  # Change to your region
+  ECR_REPOSITORY: sellerscout/webapi  # Change to your ECR repo name
+  BUILD_VERSION: ${{ vars.MAJOR_VERSION }}.${{ vars.MINOR_VERSION }}.${{ github.run_number }}.${{ vars.PATCH_VERSION }}
+  APPLICATION_NAME: 'SellerScout.WebAPI'
+  APPLICATION_PROJECT: 'SellerScout.WebAPI.csproj'
+  ARTIFACT_NAME: artifact-${{ vars.MAJOR_VERSION }}.${{ vars.MINOR_VERSION }}.${{ github.run_number }}.${{ vars.PATCH_VERSION }}.zip
+
+jobs:
+  prebuild:
+    runs-on: ubuntu-latest
+
+    steps:
+    # 1. Set build version
+    - name: Output variables
+      run: |
+        echo "Build Version: ${{ env.BUILD_VERSION }}"    
+  
+  build:
+    runs-on: ubuntu-latest
+    needs: prebuild
+    outputs:
+      build_version: ${{ env.BUILD_VERSION }}
+      artifact_name: ${{ env.ARTIFACT_NAME }}
+
+    steps:
+    - uses: actions/checkout@v4
+      
+    # 2. Setup .NET SDK      
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4  
+      with:
+        dotnet-version: 8.0.x
+
+    - name: List folder contents
+      run: ls ./${{ env.APPLICATION_NAME }}
+              
+    # 4. Restore the project's nuget dependencies        
+    - name: Restore dependencies
+      run: dotnet restore ${{ env.APPLICATION_NAME }}/${{ env.APPLICATION_PROJECT }}
+      
+    # 5. Publish the build artifacts
+    - name: Publish
+      run: |
+        dotnet publish ${{ env.APPLICATION_NAME }}/${{ env.APPLICATION_PROJECT }} \
+          --configuration Release \
+          --output ./publish \
+          -p:Version=${{ env.BUILD_VERSION }} \
+          -p:AssemblyVersion=${{ env.BUILD_VERSION }} \
+          -p:FileVersion=${{ env.BUILD_VERSION }} \
+          -p:InformationalVersion=${{ env.BUILD_VERSION }}
+
+    - name: Test
+      run: dotnet test ${{ env.APPLICATION_NAME }}/${{ env.APPLICATION_PROJECT }} --configuration Debug --no-build --verbosity normal
+
+    # ── Tests + reporting + email ───────────────────────────────────────
+      - name: Run xUnit tests
+        id: tests
+        run: |
+          dotnet test ${{ env.APPLICATION_NAME }}/${{ env.APPLICATION_PROJECT }} \
+            --configuration Release \
+            --logger "trx;LogFileName=test_results.trx" \
+            --logger "html;LogFileName=test_results.html" \
+            --results-directory ${{ github.workspace }}/TestResults \
+            --collect:"XPlat Code Coverage"
+        continue-on-error: true   # let the email step run even on failure
+
+      - name: Publish test results to PR / Checks tab
+        if: failure()
+        uses: dorny/test-reporter@v1
+        with:
+          name: xUnit Tests
+          path: TestResults/test_results.trx
+          reporter: dotnet-trx
+          fail-on-error: false
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ env.BUILD_VERSION }}
+          path: TestResults/
+
+      - name: Email test results
+        if: always()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_APP_PASSWORD }}
+          subject: "[${{ steps.tests.outcome == 'success' && 'PASS' || 'FAIL' }}] ${{ github.repository }} — Build ${{ env.BUILD_VERSION }}"
+          to: ${{ secrets.MAIL_TO }}
+          from: GitHub CI <${{ secrets.MAIL_USERNAME }}>
+          html_body: |
+            <h2>Unit Test Run — Build ${{ env.BUILD_VERSION }}</h2>
+            <p><b>Status:</b> ${{ steps.tests.outcome }}</p>
+            <p><b>Repo:</b> ${{ github.repository }}</p>
+            <p><b>Branch:</b> ${{ github.ref_name }}</p>
+            <p><b>Commit:</b> <a href="${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}">${{ github.sha }}</a></p>
+            <p><b>Author:</b> ${{ github.actor }}</p>
+            <p><b>Message:</b> ${{ github.event.head_commit.message }}</p>
+            <p><b>Run:</b> <a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}">View on GitHub</a></p>
+            <p>The full HTML report and TRX file are attached.</p>
+          attachments: TestResults/test_results.html,TestResults/test_results.trx
+
+      - name: Fail job if tests failed
+        if: steps.tests.outcome == 'failure'
+        run: exit 1
+    # ────────────────────────────────────────────────────────────────────
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}  
+                 
+    - name: Sync to S3 (Versioned artifact)
+      run: |
+        # Upload versioned artifact
+        aws s3 cp ./publish/ s3://sellerscountbucket/devops/sellerscout/webapi/deployments/raw/${{ env.BUILD_VERSION }}/ --recursive
+
+  build-test-deployment:
+    needs: build
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: Test
+      build_version: ${{ needs.build.outputs.build_version }}
+      artifact_name: ${{ needs.build.outputs.artifact_name }}
+    secrets:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AMAZON_SELLERPARTNER_CLIENT_ID: ${{ secrets.AMAZON_SELLERPARTNER_CLIENT_ID }}
+      AMAZON_SELLERPARTNER_CLIENT_SECRET: ${{ secrets.AMAZON_SELLERPARTNER_CLIENT_SECRET }}
+      AMAZON_SELLERPARTNER_APPID: ${{ secrets.AMAZON_SELLERPARTNER_APPID }}
+      AMAZON_SELLERPARTNER_AUTH_ENDPOINT_NA: ${{ secrets.AMAZON_SELLERPARTNER_AUTH_ENDPOINT_NA }}
+      AMAZON_SELLERPARTNER_AUTH_ENDPOINT_EU: ${{ secrets.AMAZON_SELLERPARTNER_AUTH_ENDPOINT_EU }}
+      AMAZON_ACCESS_KEY: ${{ secrets.AMAZON_ACCESS_KEY }}
+      STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+      STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+      STRIPE_TRIALPERIOD_DAYS: ${{ vars.STRIPE_TRIALPERIOD_DAYS }}
+      SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
+      WEBAPP_FRONTEND_BASEURL: ${{ secrets.WEBAPP_FRONTEND_BASEURL }}
+      MONGODB_CONNECTION_STRING: ${{ secrets.MONGODB_CONNECTION_STRING }}
+      MONGODB_DATABASE_NAME: ${{ secrets.MONGODB_DATABASE_NAME }}
+      JWT_ENCRYPTION_KEY: ${{ secrets.JWT_ENCRYPTION_KEY }}
+      KEEPA_API_KEY: ${{ secrets.KEEPA_API_KEY }}
+      CORS_ALLOWED_ORIGIN: ${{ vars.CORS_ALLOWED_ORIGIN }}
+      
+  
+      
+   
